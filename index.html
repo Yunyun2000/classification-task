@@ -84,6 +84,9 @@ const BLOCKS = [
 ];
 let pid = "", bi = 0, list = [], ti = 0, t0 = 0, live = false, firstTry = true;
 const records = [];
+// 每一段結束時就送出該段的資料；pending 是還在等回覆的段數，failedBlocks 記錄送不出去的段
+let pending = 0, allDone = false;
+const failedBlocks = [];
 
 function shuffle(a) { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); const x = a[i]; a[i] = a[j]; a[j] = x; } return a; }
 function show(id) { ["consent", "brief", "play", "done"].forEach(function (k) { $(k).hidden = k !== id; }); }
@@ -134,7 +137,13 @@ function begin() {
   show("play"); setTimeout(next, 700);
 }
 function next() {
-  if (ti >= list.length) { bi++; if (bi < BLOCKS.length) brief(); else finish(); return; }
+  if (ti >= list.length) {
+    saveBlock(bi + 1, 1);                                   // 這一段做完，立刻送出
+    bi++;
+    if (bi < BLOCKS.length) brief();
+    else { allDone = true; finish(); }
+    return;
+  }
   $("err").textContent = ""; $("stim").textContent = list[ti].stimulus;
   t0 = performance.now(); live = true; firstTry = true;      // 從刺激出現開始計時
 }
@@ -153,18 +162,51 @@ function toCSV() {
   const rows = records.map(function (r) { return [pid, order, r.block, r.pairing, r.phase, r.trial, r.category, r.stimulus, r.correct, r.rt_ms].join(","); });
   return head + "\n" + rows.join("\n");
 }
-function finish() {
-  show("done");
+// 用網址參數送資料（GET），再由 JSONP 回傳結果。這樣不需要送 POST 內容，瀏覽器也能確認是否收到。
+let cbSeq = 0;
+function jsonp(url, done) {
+  const name = "iatcb" + (++cbSeq), s = document.createElement("script");
+  let finished = false;
+  function finishOnce(ok) {
+    if (finished) return; finished = true;
+    clearTimeout(timer); delete window[name]; s.remove(); done(ok);
+  }
+  const timer = setTimeout(function () { finishOnce(false); }, 15000);
+  window[name] = function (res) { finishOnce(!!(res && res.ok)); };
+  s.onerror = function () { finishOnce(false); };
+  s.src = url + (url.indexOf("?") >= 0 ? "&" : "?") + "callback=" + name;
+  document.body.appendChild(s);
+}
+// 送出某一段的資料；失敗時自動重試一次
+function saveBlock(blockNo, attempt) {
+  if (CONFIG.endpoint === "") return;
+  const trials = records.filter(function (r) { return r.block === blockNo; }).map(function (r) {
+    return [r.block, r.pairing, r.phase, r.trial, r.category, r.stimulus, r.correct, r.rt_ms];
+  });
+  const payload = JSON.stringify({ id: pid, order: order, trials: trials });
+  pending++;
+  jsonp(CONFIG.endpoint + "?d=" + encodeURIComponent(payload), function (ok) {
+    pending--;
+    if (!ok && attempt < 2) { saveBlock(blockNo, attempt + 1); return; }
+    if (!ok) failedBlocks.push(blockNo);
+    checkDone();
+  });
+}
+function checkDone() { if (allDone && pending === 0) showSummary(); }
+function showSummary() {
   if (CONFIG.endpoint === "") {
     $("doneText").textContent = "目前沒有設定資料接收網址，所以資料顯示在下面，供研究者檢查。";
-    $("csv").hidden = false; $("csv").value = toCSV(); return;
+  } else if (failedBlocks.length > 0) {
+    $("doneText").textContent = "有 " + failedBlocks.length + " 段資料沒有送出，請把下面的內容複製給研究者。";
+  } else {
+    $("doneText").textContent = "資料已經送出，可以關閉這個頁面。你的代碼是 " + pid + "。";
   }
+  if (CONFIG.endpoint === "" || failedBlocks.length > 0) { $("csv").hidden = false; $("csv").value = toCSV(); }
+}
+function finish() {
+  show("done");
   $("doneText").textContent = "資料傳送中，請稍候。";
-  // 把資料送到 Apps Script。用 text/plain 與 no-cors，瀏覽器才不會擋下這個跨網站的請求。
-  fetch(CONFIG.endpoint, { method: "POST", mode: "no-cors", headers: { "Content-Type": "text/plain;charset=utf-8" },
-    body: JSON.stringify({ id: pid, order: order, trials: records }) })
-    .then(function () { $("doneText").textContent = "資料已經送出，可以關閉這個頁面。你的代碼是 " + pid + "。"; })
-    .catch(function () { $("doneText").textContent = "資料沒有送出。請把下面的內容複製給研究者。"; $("csv").hidden = false; $("csv").value = toCSV(); });
+  checkDone();
 }
 $("title").textContent = CONFIG.title; $("consentText").textContent = CONFIG.consentText;
 $("agree").addEventListener("click", function () {
